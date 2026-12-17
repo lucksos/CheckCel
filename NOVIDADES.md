@@ -1,5 +1,12 @@
 # Novidades do CheckCel
 
+## 0.5.0
+- iPhone: data do 1º uso lida direto do chip da bateria (preenche o campo sozinho).
+- Nova checagem: tempo de operação da bateria × tempo desde o 1º uso (detecta contador zerado).
+- Nova checagem: reinicializações do chip da bateria (sinal de reprogramação) e falha permanente.
+- Mostra também a capacidade nominal (o número que o 3uTools exibe) e a maior capacidade já registrada.
+- Código de fabricação da bateria decodificado; mensagem mais clara quando o Buscar iPhone não é informado pelo cabo.
+
 ## 0.4.0
 - Botão **Atualizações**: verifica, baixa e instala a versão nova sozinho (o programa fecha e abre de novo atualizado).
 - Ao abrir, o programa confere se há versão nova e avisa no próprio botão.

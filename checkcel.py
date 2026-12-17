@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover
     ios = None
 
 APP_NAME = "CheckCel"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 GITHUB_REPO = "lucksos/CheckCel"
 RELEASE_ASSET = "CheckCel.exe"
 
@@ -498,26 +498,65 @@ def as_int(v):
     return None
 
 
+APPLE_EPOCH = datetime.datetime(2001, 1, 1)
+
+
+def decode_ascii_int(v):
+    """Alguns campos da bateria são texto guardado como número (ex.: 61784013680697 -> "816009")."""
+    if isinstance(v, int) and v > 0:
+        b = v.to_bytes((v.bit_length() + 7) // 8, "big")
+        if b and all(32 <= c < 127 for c in b):
+            return b.decode("ascii")
+    return None
+
+
 def ios_battery_metrics(battery, extra=None):
     """Extrai os números da bateria (os nomes mudam entre versões do iOS; procura em todos os lugares)."""
     src = {"main": battery or {}, "extra": extra or {}}
+
+    def num(*keys):
+        return as_int(deep_find(src, list(keys)))
+
     m = {
-        "cycles": as_int(deep_find(src, ["CycleCount"])),
-        "design": as_int(deep_find(src, ["DesignCapacity"])),
+        "cycles": num("CycleCount"),
+        "design": num("DesignCapacity"),
         "raw_full": None,
-        "ios_pct": as_int(deep_find(src, ["MaximumCapacityPercent"])),
-        "last_qmax_cycles": as_int(deep_find(src, ["CycleCountLastQmax"])),
-        "op_hours": as_int(deep_find(src, ["TotalOperatingTime"])),
-        "qmax": as_int(deep_find(src, ["Qmax"])),
+        "nominal": None,
+        "ios_pct": num("MaximumCapacityPercent"),
+        "last_qmax_cycles": num("CycleCountLastQmax"),
+        "op_hours": num("TotalOperatingTime"),
+        "qmax": num("Qmax"),
+        "max_fcc": num("MaximumFCC"),
+        "min_fcc": num("MinimumFCC"),
+        "gauge_resets": num("GaugeResetCounter"),
+        "lt_resets": num("ResetCnt"),
+        "perm_failure": num("PermanentFailureStatus"),
         "manufacture": deep_find(src, ["ManufactureDate", "BatteryManufactureDate"]),
         "serial": deep_find(src, ["Serial", "BatterySerialNumber"]),
+        "first_use_chip": None,
     }
-    for key in ("AppleRawMaxCapacity", "NominalChargeCapacity", "FullChargeCapacity"):
-        v = as_int(deep_find(src, [key]))
+    code = decode_ascii_int(m["manufacture"])
+    if code:
+        m["manufacture"] = code
+    fu = num("DateOfFirstUse")
+    if fu and fu > 100_000_000:  # segundos desde 01/01/2001 (padrão da Apple)
+        try:
+            m["first_use_chip"] = APPLE_EPOCH + datetime.timedelta(seconds=fu)
+        except OverflowError:
+            pass
+    for key in ("AppleRawMaxCapacity", "FullChargeCapacity"):
+        v = num(key)
         if v and v > 300:  # valores pequenos são porcentagem, não mAh
             m["raw_full"], m["raw_key"] = v, key
             break
-    m["raw_pct"] = round(m["raw_full"] * 100 / m["design"]) if m["raw_full"] and m["design"] else None
+    v = num("NominalChargeCapacity")
+    if v and v > 300:
+        m["nominal"] = v
+    if m["raw_full"] is None and m["nominal"]:
+        m["raw_full"], m["raw_key"] = m["nominal"], "NominalChargeCapacity"
+    d = m["design"]
+    m["raw_pct"] = round(m["raw_full"] * 100 / d) if m["raw_full"] and d else None
+    m["nominal_pct"] = round(m["nominal"] * 100 / d) if m["nominal"] and d else None
     return m
 
 
@@ -535,9 +574,13 @@ def ios_battery_findings(m, product_name, settings_pct=None, first_use=None, tod
     if cycles is not None:
         bits.append(f"{cycles} ciclos")
         lines.append(f"Ciclos de carga: {cycles}")
+    nominal_pct = m.get("nominal_pct")
     if raw_pct is not None:
         bits.append(f"~{raw_pct}% pelos dados brutos")
-        lines.append(f"Capacidade pelos dados brutos: {m['raw_full']} de {m['design']} mAh ({raw_pct}%) [{m.get('raw_key')}]")
+        lines.append(f"Capacidade máxima medida: {m['raw_full']} de {m['design']} mAh ({raw_pct}%) [{m.get('raw_key')}]")
+    if nominal_pct is not None and m.get("raw_key") != "NominalChargeCapacity":
+        lines.append(f"Capacidade nominal: {m['nominal']} de {m['design']} mAh ({nominal_pct}%) — é o valor que o 3uTools "
+                     "costuma mostrar")
     if ios_pct is not None:
         lines.append(f"Capacidade máxima informada pelo iOS (MaximumCapacityPercent): {ios_pct}%")
     if settings_pct is not None:
@@ -548,11 +591,19 @@ def ios_battery_findings(m, product_name, settings_pct=None, first_use=None, tod
         lines.append(f"Tempo total de operação registrado: {m['op_hours']} h")
     if m.get("last_qmax_cycles") is not None:
         lines.append(f"Ciclos na última calibração (CycleCountLastQmax): {m['last_qmax_cycles']}")
+    if m.get("max_fcc") and m.get("design"):
+        lines.append(f"Maior capacidade já registrada: {m['max_fcc']} mAh ({round(m['max_fcc'] * 100 / m['design'])}%)"
+                     + (f"; menor: {m['min_fcc']} mAh" if m.get("min_fcc") else ""))
+    if m.get("first_use_chip"):
+        lines.append(f"1º uso registrado no chip da bateria: {m['first_use_chip']:%d/%m/%Y}")
+    if m.get("gauge_resets") is not None or m.get("lt_resets") is not None:
+        lines.append(f"Reinicializações do chip: GaugeResetCounter={m.get('gauge_resets')}, ResetCnt={m.get('lt_resets')}")
     if m.get("manufacture"):
-        lines.append(f"Data de fabricação (bruta): {m['manufacture']}")
+        lines.append(f"Código de fabricação: {m['manufacture']}")
     if m.get("serial"):
         lines.append(f"Nº de série da bateria: {m['serial']}")
-    st = WARN if (raw_pct is not None and raw_pct < 80) else INFO
+    low = min(x for x in (raw_pct, nominal_pct, 999) if x is not None)
+    st = WARN if low < 80 else INFO
     title = "Bateria: " + (", ".join(bits) if bits else "dados limitados") + (" — desgastada" if st == WARN else "")
     out.append(("bateria", st, title, "\n".join(lines) + "\n\nAbaixo de 80% a Apple recomenda a troca."))
 
@@ -594,15 +645,48 @@ def ios_battery_findings(m, product_name, settings_pct=None, first_use=None, tod
                     "paralela ou chip reprogramado."))
 
     # 4) coerência interna dos contadores
+    oh = m.get("op_hours")
+    if m.get("perm_failure"):
+        out.append(("bateria_falha", BAD, "Bateria com falha permanente registrada no chip",
+                    f"PermanentFailureStatus = {m['perm_failure']}. A bateria registrou uma falha grave; troca necessária."))
+    gr, lr = m.get("gauge_resets"), m.get("lt_resets")
+    if gr is not None or lr is not None:
+        n = (gr or 0) + (lr or 0)
+        if n > 0:
+            out.append(("bateria_chip", WARN, f"Chip da bateria já foi reiniciado ({n}x)",
+                        f"GaugeResetCounter = {gr}, ResetCnt = {lr}. Reinicializações acontecem quando a bateria é "
+                        "desconectada em reparos ou descarrega totalmente, mas também quando o chip é reprogramado. "
+                        "Pergunte se a bateria já foi mexida."))
+        else:
+            out.append(("bateria_chip", OK, "Chip da bateria nunca foi reiniciado",
+                        "GaugeResetCounter = 0 e ResetCnt = 0: nenhum sinal de reinicialização ou reprogramação do chip "
+                        "(uma reprogramação muito bem feita ainda poderia escapar, mas não é o comum)."))
     lq = m.get("last_qmax_cycles")
     if lq is not None and cycles is not None and lq > cycles + 10:
         out.append(("bateria_coerencia", BAD, "Contador de ciclos foi reduzido",
                     f"A bateria registrou {lq} ciclos na última calibração, mas hoje informa {cycles}. O contador "
                     "só aumenta; um número menor indica que os ciclos foram zerados ou reprogramados."))
-    oh = m.get("op_hours")
     if oh is not None and cycles is not None and cycles < 30 and oh > 2000:
         out.append(("bateria_horas", BAD, f"Só {cycles} ciclos, mas {oh} horas de uso registradas",
                     "Poucos ciclos com milhares de horas de operação indicam contador de ciclos zerado."))
+    fu_src = "digitado"
+    if m.get("first_use_chip"):
+        first_use, fu_src = m["first_use_chip"], "registrado no chip da bateria"
+    if first_use and oh is not None:
+        dias_cal = (today - first_use).days
+        dias_op = oh / 24
+        if dias_op + 30 < dias_cal:
+            out.append(("bateria_horas_uso", BAD, "Tempo de operação da bateria menor que o tempo desde o 1º uso",
+                        f"O chip registra {oh} h ({dias_op:.0f} dias) de operação, mas o 1º uso foi há {dias_cal} dias. "
+                        "O contador de tempo só aumenta: isso indica chip zerado ou reprogramado."))
+        elif dias_op > dias_cal + 365:
+            out.append(("bateria_horas_uso", WARN, "Bateria funcionou muito tempo antes do 1º uso",
+                        f"{dias_op:.0f} dias de operação contra {dias_cal} dias desde o 1º uso. Pode ser bateria que ficou "
+                        "muito tempo em estoque, ou de outro aparelho."))
+        else:
+            out.append(("bateria_horas_uso", OK, "Tempo de operação coerente com o 1º uso",
+                        f"{oh} h de operação ≈ {dias_op:.0f} dias, contra {dias_cal} dias desde o 1º uso "
+                        f"({first_use:%d/%m/%Y}, {fu_src}). A diferença é o período entre a fabricação e a venda."))
     if first_use and cycles:
         dias = max(1, (today - first_use).days)
         por_dia = cycles / dias
@@ -613,7 +697,7 @@ def ios_battery_findings(m, product_name, settings_pct=None, first_use=None, tod
         else:
             st, titulo = OK, f"{por_dia:.1f} ciclos por dia desde o 1º uso".replace(".", ",", 1)
             det = ("Ritmo possível (1,5 a 2 por dia é uso pesado, mas real). Os ciclos parecem verdadeiros.")
-        out.append(("bateria_ritmo", st, titulo, f"1º uso: {first_use:%d/%m/%Y} ({dias} dias)\n\n" + det))
+        out.append(("bateria_ritmo", st, titulo, f"1º uso: {first_use:%d/%m/%Y} ({dias} dias, {fu_src})\n\n" + det))
     return out
 
 
@@ -2391,6 +2475,11 @@ class IosPanel(CheckPanel):
                             "Apple ID e apagar o aparelho na sua frente.")
         elif assoc is False:
             self.add_result("findmy", OK, "Buscar iPhone desativado", f"com.apple.fmip = {fm}")
+        elif isinstance(fm, dict) and not fm:
+            self.add_result("findmy", INFO, "Buscar iPhone: o iPhone não informa pelo cabo",
+                            "Os iPhones atuais não revelam pelo cabo se o Buscar está ativo. Confira manualmente em "
+                            "Ajustes › [nome] › Buscar › Buscar iPhone (deve estar desativado) e veja se não há "
+                            "Apple ID conectado no topo dos Ajustes.")
         else:
             self.add_result("findmy", INFO, "Buscar iPhone: não deu para ler pelo cabo",
                             "Confira manualmente em Ajustes › [nome] › Buscar › Buscar iPhone (deve estar "
@@ -2456,7 +2545,7 @@ class IosPanel(CheckPanel):
                         "Perfil MDM ou com remoção bloqueada indica aparelho de empresa.")
 
     BATT_IDS = ("bateria", "bateria_ciclos", "bateria_diferenca", "bateria_acima", "bateria_coerencia",
-                "bateria_horas", "bateria_ritmo")
+                "bateria_horas", "bateria_ritmo", "bateria_horas_uso", "bateria_chip", "bateria_falha")
 
     def _ios_battery(self, data):
         b = data.get("battery")
@@ -2469,7 +2558,13 @@ class IosPanel(CheckPanel):
         m = ios_battery_metrics(b, data.get("battery_extra"))
         self.log(f"    Métricas da bateria: {m}")
         self.batt = m
+        if m.get("first_use_chip"):
+            self.ui(self._fill_first_use, f"{m['first_use_chip']:%d/%m/%Y}")
         self.ui(self._battery_eval)
+
+    def _fill_first_use(self, text):
+        if not self.extra_vars["primeiro_uso"].get().strip():
+            self.extra_vars["primeiro_uso"].set(text)
 
     def _extra_edited(self, key):
         if key in ("saude_ajustes", "primeiro_uso") and self.batt and not self.busy:
