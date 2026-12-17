@@ -9,6 +9,7 @@ pois eles trazem o serviço Apple Mobile Device, que o pymobiledevice3 usa para 
 
 import asyncio
 import datetime
+import json
 
 
 def available():
@@ -64,7 +65,7 @@ async def _collect(udid, log, pair_timeout):
     from pymobiledevice3.services.diagnostics import DiagnosticsService
 
     data = {"values": {}, "fmip": None, "fmip_error": None, "cloud": None, "cloud_error": None,
-            "profiles": None, "profiles_error": None, "battery": None, "battery_error": None}
+            "profiles": None, "profiles_error": None, "battery": None, "battery_extra": {}, "battery_error": None}
     log("    Conectando ao lockdownd (se aparecer “Confiar neste computador?” no iPhone, toque em Confiar)…")
     lockdown = await create_using_usbmux(serial=udid, autopair=True, pair_timeout=pair_timeout, label="CheckCel")
     try:
@@ -97,10 +98,18 @@ async def _collect(udid, log, pair_timeout):
         try:
             async with DiagnosticsService(lockdown) as d:
                 data["battery"] = plain(await d.get_battery())
-                b = data["battery"] or {}
-                log("    Bateria: " + ", ".join(f"{k}={b.get(k)}" for k in
-                                                 ("CycleCount", "DesignCapacity", "AppleRawMaxCapacity",
-                                                  "NominalChargeCapacity", "FullChargeCapacity") if k in b))
+                data["battery_extra"] = {}
+                for cls in ("AppleSmartBattery", "AppleSmartBatteryPack"):
+                    try:
+                        r = await d.ioregistry(ioclass=cls)
+                        if r:
+                            data["battery_extra"][cls] = plain(r)
+                    except Exception as e:
+                        log(f"    IORegistry {cls}: {type(e).__name__}: {e}")
+                log("    ===== DADOS BRUTOS DA BATERIA (para análise) =====\n" +
+                    json.dumps({"IOPMPowerSource": data["battery"], **data["battery_extra"]},
+                               indent=1, ensure_ascii=False, default=str, sort_keys=True) +
+                    "\n    ===== FIM DOS DADOS DA BATERIA =====")
         except Exception as e:
             data["battery_error"] = f"{type(e).__name__}: {e}"
             log(f"    Diagnóstico de bateria indisponível: {data['battery_error']}")

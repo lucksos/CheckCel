@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -25,3 +28,21 @@ jobs:
         with:
           name: CheckCel
           path: dist/CheckCel.exe
+      - name: Publicar a versão (release) para o botão Atualizações
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = python .github/scripts/versao.py
+          $tag = "v$ver"
+          python .github/scripts/versao.py --notas > notas.md
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag já existe: substituindo o .exe"
+            gh release upload $tag dist/CheckCel.exe --clobber
+            gh release edit $tag --notes-file notas.md
+          } else {
+            Write-Host "Criando release $tag"
+            gh release create $tag dist/CheckCel.exe --title "CheckCel $ver" --notes-file notas.md
+          }

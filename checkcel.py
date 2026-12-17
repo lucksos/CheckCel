@@ -13,6 +13,7 @@ Requer Python 3 com tkinter. O adb é baixado do site do Google se não for enco
 
 import datetime
 import gzip
+import json
 import os
 import queue
 import re
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 import webbrowser
 import zipfile
@@ -36,7 +38,9 @@ except Exception:  # pragma: no cover
     ios = None
 
 APP_NAME = "CheckCel"
-VERSION = "0.2.0"
+VERSION = "0.4.0"
+GITHUB_REPO = "lucksos/CheckCel"
+RELEASE_ASSET = "CheckCel.exe"
 
 # ---------------------------------------------------------------------------
 # Configuração (pode editar à vontade)
@@ -440,6 +444,179 @@ def tac_model_verdict(spec_brand, spec, dev_brands, model_code):
     return WARN, "a marca/modelo do IMEI não bate com o aparelho"
 
 
+def deep_find(obj, keys, _depth=0):
+    """Procura a primeira ocorrência (não vazia) de qualquer uma das chaves, em dicionários aninhados."""
+    if _depth > 8:
+        return None
+    if isinstance(obj, dict):
+        for k in keys:
+            v = obj.get(k)
+            if v not in (None, "", [], {}):
+                return v
+        for v in obj.values():
+            r = deep_find(v, keys, _depth + 1)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = deep_find(v, keys, _depth + 1)
+            if r is not None:
+                return r
+    return None
+
+
+def apple_ref_cycles(product_name):
+    """Ciclos em que a Apple projeta a bateria para manter 80%: 1000 (iPhone 15 em diante) ou 500."""
+    name = product_name or ""
+    m = re.search(r"iPhone (\d+)", name)
+    if m and int(m.group(1)) >= 15:
+        return 1000
+    if "iPhone Air" in name:
+        return 1000
+    return 500
+
+
+def parse_date_br(text):
+    t = (text or "").strip()
+    for fmt in ("%d/%m/%Y", "%d/%m/%y", "%Y-%m-%d", "%m/%Y"):
+        try:
+            return datetime.datetime.strptime(t, fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def as_int(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    if isinstance(v, list) and v and isinstance(v[0], (int, float)):
+        return int(v[0])
+    if isinstance(v, str) and v.strip().isdigit():
+        return int(v.strip())
+    return None
+
+
+def ios_battery_metrics(battery, extra=None):
+    """Extrai os números da bateria (os nomes mudam entre versões do iOS; procura em todos os lugares)."""
+    src = {"main": battery or {}, "extra": extra or {}}
+    m = {
+        "cycles": as_int(deep_find(src, ["CycleCount"])),
+        "design": as_int(deep_find(src, ["DesignCapacity"])),
+        "raw_full": None,
+        "ios_pct": as_int(deep_find(src, ["MaximumCapacityPercent"])),
+        "last_qmax_cycles": as_int(deep_find(src, ["CycleCountLastQmax"])),
+        "op_hours": as_int(deep_find(src, ["TotalOperatingTime"])),
+        "qmax": as_int(deep_find(src, ["Qmax"])),
+        "manufacture": deep_find(src, ["ManufactureDate", "BatteryManufactureDate"]),
+        "serial": deep_find(src, ["Serial", "BatterySerialNumber"]),
+    }
+    for key in ("AppleRawMaxCapacity", "NominalChargeCapacity", "FullChargeCapacity"):
+        v = as_int(deep_find(src, [key]))
+        if v and v > 300:  # valores pequenos são porcentagem, não mAh
+            m["raw_full"], m["raw_key"] = v, key
+            break
+    m["raw_pct"] = round(m["raw_full"] * 100 / m["design"]) if m["raw_full"] and m["design"] else None
+    return m
+
+
+def ios_battery_findings(m, product_name, settings_pct=None, first_use=None, today=None):
+    """Regras de bateria do iPhone. Devolve [(id, status, título, detalhe)]."""
+    out = []
+    today = today or datetime.datetime.now()
+    cycles, raw_pct, ios_pct = m.get("cycles"), m.get("raw_pct"), m.get("ios_pct")
+    shown = settings_pct if settings_pct is not None else ios_pct
+    shown_src = "nos Ajustes (digitado)" if settings_pct is not None else "pelo próprio iOS"
+    ref = apple_ref_cycles(product_name)
+
+    # 0) resumo
+    bits, lines = [], []
+    if cycles is not None:
+        bits.append(f"{cycles} ciclos")
+        lines.append(f"Ciclos de carga: {cycles}")
+    if raw_pct is not None:
+        bits.append(f"~{raw_pct}% pelos dados brutos")
+        lines.append(f"Capacidade pelos dados brutos: {m['raw_full']} de {m['design']} mAh ({raw_pct}%) [{m.get('raw_key')}]")
+    if ios_pct is not None:
+        lines.append(f"Capacidade máxima informada pelo iOS (MaximumCapacityPercent): {ios_pct}%")
+    if settings_pct is not None:
+        lines.append(f"Saúde digitada (Ajustes): {settings_pct}%")
+    if m.get("qmax") and m.get("design"):
+        lines.append(f"Qmax (capacidade química medida): {m['qmax']} mAh ({round(m['qmax'] * 100 / m['design'])}%)")
+    if m.get("op_hours") is not None:
+        lines.append(f"Tempo total de operação registrado: {m['op_hours']} h")
+    if m.get("last_qmax_cycles") is not None:
+        lines.append(f"Ciclos na última calibração (CycleCountLastQmax): {m['last_qmax_cycles']}")
+    if m.get("manufacture"):
+        lines.append(f"Data de fabricação (bruta): {m['manufacture']}")
+    if m.get("serial"):
+        lines.append(f"Nº de série da bateria: {m['serial']}")
+    st = WARN if (raw_pct is not None and raw_pct < 80) else INFO
+    title = "Bateria: " + (", ".join(bits) if bits else "dados limitados") + (" — desgastada" if st == WARN else "")
+    out.append(("bateria", st, title, "\n".join(lines) + "\n\nAbaixo de 80% a Apple recomenda a troca."))
+
+    # 1) ciclos × saúde (referência Apple por geração)
+    if cycles is not None and cycles >= 200:
+        spec_val = max(0, round(100 - 20 * cycles / ref))
+        best_val = max(0, round(100 - 10 * cycles / ref))
+        texto_ref = (f"Referência da Apple para este modelo: 80% com {ref} ciclos. Com {cycles} ciclos, o esperado "
+                     f"fica entre ~{spec_val}% (desgaste no ritmo previsto) e ~{best_val}% (metade do ritmo previsto, "
+                     "bateria excepcional).")
+        altos = []
+        if shown is not None and shown > best_val:
+            altos.append(f"{shown}% {shown_src}")
+        if raw_pct is not None and raw_pct > best_val:
+            altos.append(f"{raw_pct}% pelos dados brutos")
+        if altos:
+            out.append(("bateria_ciclos", WARN, f"Saúde alta demais para {cycles} ciclos ({', '.join(altos)})",
+                        texto_ref + "\n\nUma saúde acima disso é muito improvável: ou a estimativa está errada, ou os "
+                        "dados de saúde foram reprogramados. Para negociar, considere o valor mais baixo."))
+        else:
+            out.append(("bateria_ciclos", OK, f"Saúde coerente com {cycles} ciclos", texto_ref))
+
+    # 2) o que o iOS mostra × dados brutos
+    if shown is not None and raw_pct is not None:
+        diff = shown - raw_pct
+        if diff >= 8:
+            out.append(("bateria_diferenca", WARN, f"iOS mostra {shown}%, mas os dados brutos indicam {raw_pct}%",
+                        f"Diferença de {diff} pontos (valor {shown_src}). Pequenas diferenças são normais, porque cada "
+                        "um calcula de um jeito, mas acima de ~8 pontos o número mais alto merece desconfiança, ainda "
+                        "mais se a saúde também estiver alta demais para os ciclos."))
+        else:
+            out.append(("bateria_diferenca", OK, f"iOS ({shown}%) e dados brutos ({raw_pct}%) próximos",
+                        f"Diferença de {diff} pontos — normal."))
+
+    # 3) capacidade acima da de fábrica
+    if raw_pct is not None and raw_pct > 105 and (cycles or 0) > 50:
+        out.append(("bateria_acima", WARN, f"Capacidade acima da de fábrica ({raw_pct}%) com {cycles} ciclos",
+                    "Bateria usada informando mais capacidade do que a de fábrica é sinal clássico de bateria "
+                    "paralela ou chip reprogramado."))
+
+    # 4) coerência interna dos contadores
+    lq = m.get("last_qmax_cycles")
+    if lq is not None and cycles is not None and lq > cycles + 10:
+        out.append(("bateria_coerencia", BAD, "Contador de ciclos foi reduzido",
+                    f"A bateria registrou {lq} ciclos na última calibração, mas hoje informa {cycles}. O contador "
+                    "só aumenta; um número menor indica que os ciclos foram zerados ou reprogramados."))
+    oh = m.get("op_hours")
+    if oh is not None and cycles is not None and cycles < 30 and oh > 2000:
+        out.append(("bateria_horas", BAD, f"Só {cycles} ciclos, mas {oh} horas de uso registradas",
+                    "Poucos ciclos com milhares de horas de operação indicam contador de ciclos zerado."))
+    if first_use and cycles:
+        dias = max(1, (today - first_use).days)
+        por_dia = cycles / dias
+        if por_dia > 3:
+            st, titulo = WARN, f"{por_dia:.1f} ciclos por dia desde o 1º uso — incoerente".replace(".", ",", 1)
+            det = ("Mais de 3 ciclos completos por dia, todos os dias, é praticamente impossível. A data de primeiro "
+                   "uso ou o contador de ciclos não batem.")
+        else:
+            st, titulo = OK, f"{por_dia:.1f} ciclos por dia desde o 1º uso".replace(".", ",", 1)
+            det = ("Ritmo possível (1,5 a 2 por dia é uso pesado, mas real). Os ciclos parecem verdadeiros.")
+        out.append(("bateria_ritmo", st, titulo, f"1º uso: {first_use:%d/%m/%Y} ({dias} dias)\n\n" + det))
+    return out
+
+
 def resource_path(name):
     base = getattr(sys, "_MEIPASS", None)
     for d in ([base] if base else []) + [app_dir()]:
@@ -462,6 +639,108 @@ def tac_lookup_file(path, tacs):
                     if len(found) == len(want):
                         break
     return found
+
+
+def parse_version(s):
+    nums = re.findall(r"\d+", s or "")
+    return tuple(int(n) for n in nums[:3]) if nums else (0,)
+
+
+def fetch_latest_release(repo=GITHUB_REPO, timeout=15):
+    """Consulta a última versão publicada no GitHub (releases)."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
+                                 headers={"Accept": "application/vnd.github+json",
+                                          "User-Agent": f"{APP_NAME}/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    asset = next((a for a in data.get("assets") or [] if a.get("name") == RELEASE_ASSET), None) or {}
+    return {"tag": data.get("tag_name", ""), "version": parse_version(data.get("tag_name", "")),
+            "notes": data.get("body") or "", "url": data.get("html_url", ""),
+            "asset_url": asset.get("browser_download_url"), "asset_size": asset.get("size")}
+
+
+def wait_pid_exit(pid, timeout=60):
+    """Espera o processo terminar (Windows: WaitForSingleObject; outros: sinal 0)."""
+    if not pid:
+        return
+    deadline = time.time() + timeout
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+            if h:
+                k32.WaitForSingleObject(h, int(timeout * 1000))
+                k32.CloseHandle(h)
+            return
+        except Exception:
+            pass
+    while time.time() < deadline:
+        try:
+            os.kill(int(pid), 0)
+        except OSError:
+            return
+        time.sleep(0.5)
+
+
+def show_native_error(msg):
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, APP_NAME, 0x10)
+            return
+        except Exception:
+            pass
+    print(msg, file=sys.stderr)
+
+
+def finish_update(args):
+    """Executado pelo .exe NOVO: espera o antigo fechar, copia-se por cima dele e abre o programa."""
+    try:
+        i = args.index("--finish-update")
+        old_path = args[i + 1]
+        pids = [int(x) for x in args[i + 2:] if x.isdigit()]
+    except (ValueError, IndexError):
+        show_native_error("Parâmetros de atualização inválidos.")
+        return
+    for pid in pids:
+        wait_pid_exit(pid, 60)
+    last_err = None
+    for _ in range(60):
+        try:
+            shutil.copyfile(sys.executable, old_path)
+            last_err = None
+            break
+        except OSError as e:
+            last_err = e
+            time.sleep(1)
+    if last_err is not None:
+        show_native_error(f"Não consegui substituir o programa antigo:\n{old_path}\n\n{last_err}\n\n"
+                          f"A versão nova continua em:\n{sys.executable}")
+        return
+    subprocess.Popen([old_path], close_fds=True, cwd=os.path.dirname(old_path) or None)
+
+
+def cleanup_update_leftover():
+    """Na abertura, apaga o CheckCel.new.exe que sobrou da atualização (com algumas tentativas)."""
+    if not getattr(sys, "frozen", False):
+        return
+    base, ext = os.path.splitext(sys.executable)
+    leftover = base + ".new" + ext
+    if os.path.normcase(leftover) == os.path.normcase(sys.executable):
+        return
+
+    def work():
+        for _ in range(20):
+            if not os.path.exists(leftover):
+                return
+            try:
+                os.remove(leftover)
+                return
+            except OSError:
+                time.sleep(1)
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 def app_dir():
@@ -507,6 +786,9 @@ class App:
         self.tac_path = resource_path("tacdb.tsv.gz")
         self.tac_cache = {}
         self.tac_lock = threading.Lock()
+        self.update_info = None
+        self.update_buttons = []
+        self._update_busy = False
 
         self.nb = ttk.Notebook(root)
         self.nb.pack(fill="both", expand=True)
@@ -524,6 +806,8 @@ class App:
         self.log(f"Base TAC: {self.tac_path or 'não encontrada (checagem IMEI × modelo desativada)'}")
         self.android.startup()
         self.ios.startup()
+        cleanup_update_leftover()
+        self.root.after(2500, lambda: self.check_update(silent=True))
 
     def ui(self, fn, *args):
         self.q.put((fn, args))
@@ -579,6 +863,132 @@ class App:
             self.ui(callback)
 
         threading.Thread(target=work, daemon=True).start()
+
+    # ---- atualização
+    def set_update_text(self, text):
+        for b in self.update_buttons:
+            b.configure(text=text)
+
+    def on_update_button(self):
+        if self.update_info and self.update_info["version"] > parse_version(VERSION):
+            self._offer_update(self.update_info)
+        else:
+            self.check_update(silent=False)
+
+    def check_update(self, silent=False):
+        if self._update_busy:
+            return
+        self._update_busy = True
+        if not silent:
+            self.set_update_text("Procurando…")
+        threading.Thread(target=self._update_worker, args=(silent,), daemon=True).start()
+
+    def _update_worker(self, silent):
+        try:
+            info = fetch_latest_release()
+            self.log(f"Atualização: última versão publicada {info['tag'] or '?'} (esta: {VERSION})")
+            self.ui(self._update_result, info, None, silent)
+        except Exception as e:
+            self.log(f"Atualização: não consegui consultar o GitHub — {type(e).__name__}: {e}")
+            self.ui(self._update_result, None, e, silent)
+        finally:
+            self._update_busy = False
+
+    def _update_result(self, info, err, silent):
+        if err is not None:
+            self.set_update_text("Atualizações")
+            if not silent:
+                msg = f"{type(err).__name__}: {err}"
+                if isinstance(err, urllib.error.HTTPError) and err.code == 404:
+                    msg = ("Nenhuma versão publicada foi encontrada. O repositório precisa estar público e ter "
+                           "pelo menos uma versão (release) gerada pelo GitHub Actions.")
+                messagebox.showwarning("Atualizações", f"Não consegui verificar atualizações.\n\n{msg}")
+            return
+        if info["version"] <= parse_version(VERSION):
+            self.update_info = None
+            self.set_update_text("Atualizações")
+            if not silent:
+                messagebox.showinfo("Atualizações", f"Você já está na versão mais recente ({VERSION}).")
+            return
+        self.update_info = info
+        self.set_update_text(f"⬆ Atualizar para {info['tag']}")
+        if not silent:
+            self._offer_update(info)
+
+    def _offer_update(self, info):
+        notes = info["notes"].strip()
+        if len(notes) > 1200:
+            notes = notes[:1200] + "…"
+        head = f"Versão {info['tag']} disponível (você tem a {VERSION}).\n\nNovidades:\n{notes or '(sem notas)'}\n\n"
+        frozen_win = getattr(sys, "frozen", False) and os.name == "nt"
+        if not frozen_win or not info.get("asset_url"):
+            if messagebox.askyesno("Atualização disponível", head + "A troca automática só funciona no .exe do "
+                                   "Windows. Abrir a página da versão no navegador?"):
+                webbrowser.open(info["url"])
+            return
+        if not messagebox.askyesno("Atualização disponível", head + "Baixar e instalar agora? O programa vai "
+                                   "fechar e abrir de novo já atualizado."):
+            return
+        self._update_busy = True
+        for b in self.update_buttons:
+            b.configure(state="disabled")
+        threading.Thread(target=self._download_update, args=(info,), daemon=True).start()
+
+    def _download_update(self, info):
+        exe = sys.executable
+        base, ext = os.path.splitext(exe)
+        target = base + ".new" + ext
+        try:
+            self.log(f"Atualização: baixando {info['asset_url']} -> {target}")
+            req = urllib.request.Request(info["asset_url"], headers={"User-Agent": f"{APP_NAME}/{VERSION}"})
+            total = info.get("asset_size") or 0
+            done = 0
+            with urllib.request.urlopen(req, timeout=60) as r, open(target, "wb") as f:
+                while True:
+                    chunk = r.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        self.ui(self.set_update_text, f"Baixando… {done * 100 // total}%")
+            with open(target, "rb") as f:
+                magic = f.read(2)
+            if magic != b"MZ" or done < 1_000_000 or (total and done != total):
+                raise RuntimeError(f"arquivo baixado parece incompleto ({done} de {total} bytes)")
+            self.log("Atualização: download concluído; reiniciando para trocar o programa")
+            pids = [str(os.getpid())]
+            try:
+                pids.append(str(os.getppid()))  # no .exe de arquivo único, o processo pai também segura o arquivo
+            except Exception:
+                pass
+            subprocess.Popen([target, "--finish-update", exe] + pids, close_fds=True,
+                             cwd=os.path.dirname(exe) or None)
+            self.ui(self._quit_for_update)
+        except PermissionError as e:
+            self.log(f"Atualização: sem permissão para gravar ao lado do programa — {e}")
+            self.ui(self._update_failed, "Sem permissão para gravar na pasta do programa. Mova o CheckCel.exe para "
+                                         "uma pasta sua (ex.: Documentos) ou baixe pela página da versão.", info)
+        except Exception as e:
+            self.log("Atualização: falha no download:\n" + traceback.format_exc())
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            self.ui(self._update_failed, f"{type(e).__name__}: {e}", info)
+
+    def _update_failed(self, msg, info):
+        self._update_busy = False
+        for b in self.update_buttons:
+            b.configure(state="normal")
+        self.set_update_text(f"⬆ Atualizar para {info['tag']}")
+        if messagebox.askyesno("Atualização", f"A atualização falhou:\n\n{msg}\n\nAbrir a página da versão no "
+                               "navegador para baixar manualmente?"):
+            webbrowser.open(info["url"])
+
+    def _quit_for_update(self):
+        self.android.shutdown()
+        self.root.destroy()
 
     # ---- terminal
     def show_terminal(self):
@@ -657,7 +1067,7 @@ class CheckPanel(ttk.Frame):
     SITES = []
     CHECKLIST = []
     AJUDA = ""
-    EXTRA_FIELDS = []  # [(chave, rótulo)]
+    EXTRA_FIELDS = []  # [(chave, rótulo, tem botão Copiar)]
 
     def __init__(self, app, parent):
         super().__init__(parent)
@@ -696,6 +1106,9 @@ class CheckPanel(ttk.Frame):
         self.status_var = tk.StringVar(value="Aguardando…")
         ttk.Label(top, textvariable=self.status_var, font=("Segoe UI", 11, "bold")).pack(side="left", padx=6)
         ttk.Button(top, text="Ver terminal", command=self.app.show_terminal).pack(side="right", padx=3)
+        ub = ttk.Button(top, text="Atualizações", command=self.app.on_update_button)
+        ub.pack(side="right", padx=3)
+        self.app.update_buttons.append(ub)
         ttk.Button(top, text="Exportar relatório", command=self.export_report).pack(side="right", padx=3)
         ttk.Button(top, text="Como conectar",
                    command=lambda: messagebox.showinfo("Como conectar", self.AJUDA)).pack(side="right", padx=3)
@@ -737,8 +1150,35 @@ class CheckPanel(ttk.Frame):
         left.columnconfigure(0, weight=1)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
-        right = ttk.Frame(pw, padding=(8, 0, 0, 0))
-        pw.add(right, weight=1)
+        # painel da direita com rolagem (cabe em telas menores)
+        outer = ttk.Frame(pw)
+        pw.add(outer, weight=1)
+        bg = ttk.Style().lookup("TFrame", "background") or self.winfo_toplevel().cget("bg")
+        canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0, width=450, background=bg)
+        vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        right = ttk.Frame(canvas, padding=(8, 0, 4, 0))
+        win = canvas.create_window((0, 0), window=right, anchor="nw")
+        right.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        def _wheel(e):
+            if canvas.bbox("all") and canvas.bbox("all")[3] > canvas.winfo_height():
+                step = -1 if (getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4) else 1
+                canvas.yview_scroll(step * 3, "units")
+
+        def _bind(_e):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                canvas.bind_all(seq, _wheel)
+
+        def _unbind(_e):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                canvas.unbind_all(seq)
+
+        outer.bind("<Enter>", _bind)
+        outer.bind("<Leave>", _unbind)
 
         fi = ttk.LabelFrame(right, text=" IMEI ", padding=8)
         fi.pack(fill="x")
@@ -755,11 +1195,13 @@ class CheckPanel(ttk.Frame):
             v.trace_add("write", lambda *_a, v=v, s=s, lbl=lbl: self._imei_edited(v, s, lbl))
             self.imei_vars.append(v)
             row += 1
-        for key, label in self.EXTRA_FIELDS:
+        for key, label, copiavel in self.EXTRA_FIELDS:
             ttk.Label(fi, text=label).grid(row=row, column=0, sticky="w")
             v = tk.StringVar()
             ttk.Entry(fi, textvariable=v, width=19, font=("Consolas", 11)).grid(row=row, column=1, padx=4, pady=2)
-            ttk.Button(fi, text="Copiar", width=7, command=lambda v=v, l=label: self.copy(v.get().strip(), l.rstrip(":"))).grid(row=row, column=2)
+            if copiavel:
+                ttk.Button(fi, text="Copiar", width=7, command=lambda v=v, l=label: self.copy(v.get().strip(), l.rstrip(":"))).grid(row=row, column=2)
+            v.trace_add("write", lambda *_a, k=key: self._extra_edited(k))
             self.extra_vars[key] = v
             row += 1
         ttk.Label(fi, text=self.imei_hint(), font=("Segoe UI", 8), foreground="#555",
@@ -794,6 +1236,9 @@ class CheckPanel(ttk.Frame):
 
     def actions(self):
         return []
+
+    def _extra_edited(self, key):
+        pass
 
     def imei_hint(self):
         return ""
@@ -1072,7 +1517,7 @@ class CheckPanel(ttk.Frame):
                 val = "válido" if imei_valido(im) else "INVÁLIDO"
                 fontes = ", ".join(self.imei_sources.get(im, ["digitado"]))
                 L.append(f"  IMEI {i + 1}: {im} ({val}; fonte: {fontes})")
-        for key, label in self.EXTRA_FIELDS:
+        for key, label, _c in self.EXTRA_FIELDS:
             if self.extra_vars[key].get().strip():
                 L.append(f"  {label} {self.extra_vars[key].get().strip()}")
         L += ["", "== Consultas online"]
@@ -1766,20 +2211,24 @@ class IosPanel(CheckPanel):
     SITES = [SITE_CELULAR_SEGURO, SITE_ANATEL, SITE_APPLE]
     CHECKLIST = CHECKLIST_IOS
     AJUDA = AJUDA_IOS
-    EXTRA_FIELDS = [("serial", "Nº de série:")]
+    EXTRA_FIELDS = [("serial", "Nº de série:", True),
+                    ("saude_ajustes", "Saúde (Ajustes) %:", False),
+                    ("primeiro_uso", "1º uso (dd/mm/aaaa):", False)]
 
     def __init__(self, app, parent):
         self.udid = None
         self.lib_ok, self.lib_err = (ios.available() if ios else (False, "checkcel_ios.py não encontrado"))
         self.mux_error = None
         self.values = {}
+        self.batt = None
         super().__init__(app, parent)
 
     def actions(self):
         return [("▶  Varrer", self.scan)]
 
     def imei_hint(self):
-        return "No iPhone: Ajustes › Geral › Sobre (ou disque *#06#). O nº de série vai no site da Apple."
+        return ("No iPhone: Ajustes › Geral › Sobre (ou disque *#06#). O nº de série vai no site da Apple. "
+                "Saúde e 1º uso: Ajustes › Bateria › Saúde da Bateria (opcionais; melhoram a análise da bateria).")
 
     def can_act(self):
         return bool(self.udid)
@@ -1852,6 +2301,7 @@ class IosPanel(CheckPanel):
             if new and self.udid and new != self.udid:
                 self._reset_device_state()
                 self.values = {}
+                self.batt = None
             if new:
                 self.app.focus_panel(self)
         self.udid = new
@@ -2005,45 +2455,42 @@ class IosPanel(CheckPanel):
                         "ao vendedor para removê-los (Ajustes › Geral › VPN e Gerenciamento de Dispositivos). "
                         "Perfil MDM ou com remoção bloqueada indica aparelho de empresa.")
 
+    BATT_IDS = ("bateria", "bateria_ciclos", "bateria_diferenca", "bateria_acima", "bateria_coerencia",
+                "bateria_horas", "bateria_ritmo")
+
     def _ios_battery(self, data):
         b = data.get("battery")
         if not b:
+            self.batt = None
             self.add_result("bateria", INFO, "Bateria: dados indisponíveis",
                             "Confira em Ajustes › Bateria › Saúde da Bateria." +
                             (f"\n\nDetalhe técnico: {data.get('battery_error')}" if data.get("battery_error") else ""))
             return
-        bd = b.get("BatteryData") or {}
+        m = ios_battery_metrics(b, data.get("battery_extra"))
+        self.log(f"    Métricas da bateria: {m}")
+        self.batt = m
+        self.ui(self._battery_eval)
 
-        def look(*keys):
-            for k in keys:
-                for src in (b, bd):
-                    if src.get(k) not in (None, ""):
-                        return src.get(k)
-            return None
+    def _extra_edited(self, key):
+        if key in ("saude_ajustes", "primeiro_uso") and self.batt and not self.busy:
+            self._battery_eval()
 
-        cycles = look("CycleCount")
-        design = look("DesignCapacity")
-        full = look("AppleRawMaxCapacity", "NominalChargeCapacity", "FullChargeCapacity")
-        serial = look("Serial", "BatterySerialNumber")
-        parts, status, bits = [], INFO, []
-        if cycles is not None:
-            parts.append(f"Ciclos de carga: {cycles}")
-            bits.append(f"{cycles} ciclos")
-        pct = None
-        if isinstance(design, int) and isinstance(full, int) and design > 0:
-            pct = round(full * 100 / design)
-            parts.append(f"Capacidade: {full} de {design} mAh ({pct}%)")
-            bits.append(f"~{pct}% da capacidade")
-            if pct < 80:
-                status = WARN
-        if serial:
-            parts.append(f"Nº de série da bateria: {serial}")
-        title = "Bateria: " + (", ".join(bits) if bits else "dados limitados")
-        if status == WARN:
-            title += " — desgastada"
-        self.add_result("bateria", status, title,
-                        "\n".join(parts) + "\n\nA estimativa pode diferir um pouco da “Saúde da Bateria” dos Ajustes. "
-                        "Se lá aparecer “Peça desconhecida”, a bateria foi trocada por uma não original.")
+    def _battery_eval(self):
+        if not self.batt:
+            return
+        txt = self.extra_vars["saude_ajustes"].get().strip().rstrip("%").strip()
+        settings_pct = int(txt) if txt.isdigit() and 1 <= int(txt) <= 110 else None
+        first_use = parse_date_br(self.extra_vars["primeiro_uso"].get())
+        name = ios.product_name(self.values.get("ProductType")) if (ios and self.values) else ""
+        found = ios_battery_findings(self.batt, name, settings_pct, first_use)
+        ids = {f[0] for f in found}
+        for rid in self.BATT_IDS:
+            if rid not in ids:
+                self._remove_result(rid)
+        for rid, st, title, detail in found:
+            self._upsert_result(rid, st, title, detail)
+        if not self.busy:
+            self._resort()
 
     def _ios_imei(self, data):
         v = data.get("values") or {}
@@ -2101,6 +2548,9 @@ def selftest():
 
 
 def main():
+    if "--finish-update" in sys.argv:
+        finish_update(sys.argv)
+        return
     if "--selftest" in sys.argv:
         selftest()
         return
